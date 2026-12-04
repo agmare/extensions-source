@@ -7,13 +7,16 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.lib.i18n.Intl
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.textOrNull
 import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.json.JsonElement
@@ -23,7 +26,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import org.jsoup.select.Elements
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.min
@@ -66,7 +68,7 @@ abstract class MMRCMS : KeiSource() {
 
     protected open fun popularMangaUrl(page: Int) = "$baseUrl/filterList?page=$page&sortBy=views&asc=false"
 
-    override suspend fun getPopularManga(page: Int) = popularMangaParse(client.get(popularMangaUrl(page)).asJsoup())
+    override suspend fun getPopularManga(page: Int) = popularMangaParse(client.get(popularMangaUrl(page), Fetch.DOCUMENT).asJsoup())
 
     protected open fun popularMangaParse(document: Document): MangasPage {
         val mangas = document.select(popularMangaSelector()).map { popularMangaFromElement(it) }
@@ -82,7 +84,7 @@ abstract class MMRCMS : KeiSource() {
 
     protected open fun latestUpdatesUrl(page: Int) = "$baseUrl/latest-release?page=$page"
 
-    override suspend fun getLatestUpdates(page: Int) = latestUpdatesParse(client.get(latestUpdatesUrl(page)))
+    override suspend fun getLatestUpdates(page: Int) = latestUpdatesParse(client.get(latestUpdatesUrl(page), Fetch.DOCUMENT))
 
     protected open fun latestUpdatesParse(response: Response): MangasPage {
         val document = response.asJsoup()
@@ -106,7 +108,7 @@ abstract class MMRCMS : KeiSource() {
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         if (query.isEmpty() && supportsAdvancedSearch) {
-            val document = client.get("$baseUrl/advanced-search").asJsoup()
+            val document = client.get("$baseUrl/advanced-search", Fetch.DOCUMENT).asJsoup()
             val params = baseUrl.toHttpUrl().newBuilder().apply {
                 filters.filterIsInstance<UriFilter>().forEach { it.addToUri(this) }
             }.build().encodedQuery.orEmpty()
@@ -122,13 +124,13 @@ abstract class MMRCMS : KeiSource() {
                 }
             }.build()
 
-            val resDoc = client.post("$baseUrl/advSearchFilter", body = body).asJsoup()
+            val resDoc = client.post("$baseUrl/advSearchFilter", Fetch.DOCUMENT, body = body).asJsoup()
             val mangas = resDoc.select(searchMangaSelector()).map { searchMangaFromElement(it) }
             val hasNextPage = searchMangaNextPageSelector()?.let { resDoc.selectFirst(it) != null } ?: false
             return MangasPage(mangas, hasNextPage)
         }
 
-        return searchMangaParse(client.get(searchMangaUrl(page, query, filters)), page)
+        return searchMangaParse(client.get(searchMangaUrl(page, query, filters), Fetch.DOCUMENT), page)
     }
 
     protected open fun searchMangaUrl(page: Int, query: String, filters: FilterList): String = baseUrl.toHttpUrl().newBuilder().apply {
@@ -182,9 +184,12 @@ abstract class MMRCMS : KeiSource() {
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.size < 2 || url.pathSegments.first() != itemPath) return null
+        if (url.host.removePrefix("www.") != baseUrl.toHttpUrl().host.removePrefix("www.")) return null
+        if (url.pathSegments.size < 2 || url.pathSegments.first() != itemPath) return null
 
-        return mangaDetailsParse(client.get(url).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
+        val mangaUrl = "/$itemPath/${url.pathSegments[1]}"
+        val manga = SManga.create().apply { this.url = mangaUrl }
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga.apply { this.url = mangaUrl }
     }
 
     // Details and chapters come from the same page
@@ -194,7 +199,7 @@ abstract class MMRCMS : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(mangaDetailsParse(document), chapterListParse(document))
     }
 
@@ -213,22 +218,19 @@ abstract class MMRCMS : KeiSource() {
             document.location(),
             document.selectFirst(".row img.img-responsive")?.imgAttr(),
         )
-        description = document.select(".row .well").let {
-            it.select("h5").remove()
-            it.textWithNewlines()
-        }
+        description = MarkdownDescription.Builder()
+            .description(document.selectFirst(".row .well")?.apply { select("h5").remove() }, keepNewlines = true)
+            .build()
 
         document.select(".row .dl-horizontal dt").forEach { element ->
             when (element.text().lowercase().removeSuffix(":")) {
-                in detailAuthor -> author = element.nextElementSibling()!!.text()
+                in detailAuthor -> author = element.nextElementSibling()?.textOrNull()
 
-                in detailArtist -> artist = element.nextElementSibling()!!.text()
+                in detailArtist -> artist = element.nextElementSibling()?.textOrNull()
 
-                in detailGenre -> genre = element.nextElementSibling()!!.select("a").joinToString {
-                    it.text()
-                }
+                in detailGenre -> genre = element.nextElementSibling()?.select("a")?.joinToString { it.text() }?.ifEmpty { null }
 
-                in detailStatus -> status = when (element.nextElementSibling()!!.text().lowercase()) {
+                in detailStatus -> status = when (element.nextElementSibling()?.text()?.lowercase()) {
                     in detailStatusComplete -> SManga.COMPLETED
                     in detailStatusOngoing -> SManga.ONGOING
                     in detailStatusDropped -> SManga.CANCELLED
@@ -272,7 +274,7 @@ abstract class MMRCMS : KeiSource() {
         }
     }
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(getChapterUrl(chapter)).asJsoup())
+    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup())
 
     protected open fun pageListParse(document: Document): List<Page> = document.select("#all > img.img-responsive").mapIndexed { i, it ->
         Page(i, imageUrl = it.imgAttr())
@@ -281,7 +283,7 @@ abstract class MMRCMS : KeiSource() {
     override val supportsFilterFetching get() = fetchFilterOptions
 
     override suspend fun fetchFilterData(): JsonElement = if (supportsAdvancedSearch) {
-        val document = client.get("$baseUrl/advanced-search").asJsoup()
+        val document = client.get("$baseUrl/advanced-search", Fetch.DOCUMENT).asJsoup()
 
         FilterData(
             categories = document.select("select[name='categories[]'] option").map {
@@ -296,7 +298,7 @@ abstract class MMRCMS : KeiSource() {
             sortOptions = emptyList(),
         )
     } else {
-        val document = client.get("$baseUrl/$itemPath-list").asJsoup()
+        val document = client.get("$baseUrl/$itemPath-list", Fetch.DOCUMENT).asJsoup()
 
         FilterData(
             categories = document.select("a.category").map {
@@ -415,10 +417,5 @@ abstract class MMRCMS : KeiSource() {
         hasAttr("data-lazy-src") -> absUrl("data-lazy-src")
         hasAttr("data-src") -> absUrl("data-src")
         else -> absUrl("src")
-    }
-
-    protected fun Elements.textWithNewlines() = run {
-        select("p, br").prepend("\\n")
-        text().replace("\\n", "\n").replace("\n ", "\n")
     }
 }
