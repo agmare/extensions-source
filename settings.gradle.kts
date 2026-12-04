@@ -34,7 +34,7 @@ rootProject.name = "Keiyoushi"
  * Add or remove modules to load as needed for local development here.
  */
 // loadAllIndividualExtensions()
-loadIndividualExtension("fa", "mt98")
+loadIndividualExtension("fa", "manhwatower")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================

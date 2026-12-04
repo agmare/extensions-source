@@ -30,14 +30,14 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew spotlessApply
-          ./gradlew :src:fa:mt98:assembleRelease
+          ./gradlew :src:fa:manhwatower:assembleRelease
 
       - name: Generate and Sign Repository JSON
         env:
           SIGNING_PRIVATE_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
         run: |
           mkdir -p repo/apk
-          cp src/fa/mt98/build/outputs/apk/release/*.apk repo/apk/
+          cp src/fa/manhwatower/build/outputs/apk/release/*.apk repo/apk/
           
           APK_FILE=$(ls repo/apk/*.apk)
           APK_NAME=$(basename "$APK_FILE")
@@ -57,7 +57,7 @@ jobs:
             "packages": [
               {
                 "name": "Manhwa Tower",
-                "pkg": "eu.kanade.tachiyomi.extension.fa.mt98",
+                "pkg": "eu.kanade.tachiyomi.extension.fa.manhwatower",
                 "apk": "apk/${APK_NAME}",
                 "version": "1.6.2",
                 "code": 2,

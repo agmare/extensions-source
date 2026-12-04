@@ -1,4 +1,4 @@
-package eu.kanade.tachiyomi.extension.fa.mt98
+package eu.kanade.tachiyomi.extension.fa.manhwatower
 
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.await
@@ -20,7 +20,7 @@ import okhttp3.Headers
 import okhttp3.Request
 
 @Source
-class MT98(
+class MANHWATOWER(
     override val lang: String,
     override val id: Long,
 ) : KeiSource() {
