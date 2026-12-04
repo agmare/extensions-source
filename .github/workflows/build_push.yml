@@ -223,15 +223,15 @@ jobs:
           cd repo
           python -m pip install --user --upgrade protobuf
           python -u ../main/.github/scripts/publish-repo.py "$DELETE" "$GITHUB_SHA" "$FULL_REBUILD"
-          git config --global user.email "156378334+keiyoushi-bot@users.noreply.github.com"
-          git config --global user.name "keiyoushi-bot"
+          git config --global user.email "169591869+agmare@users.noreply.github.com"
+          git config --global user.name "agmare"
           git status
           if [ -n "$(git status --porcelain)" ]; then
             git add .
             git commit -m "Update extensions repo"
             git push
-            curl https://purge.jsdelivr.net/gh/keiyoushi/extensions@repo/index.json
-            curl https://purge.jsdelivr.net/gh/keiyoushi/extensions@repo/index.pb
+            curl https://purge.jsdelivr.net/gh/agmare/extensions@repo/index.json
+            curl https://purge.jsdelivr.net/gh/agmare/extensions@repo/index.pb
           else
             echo "No changes to commit"
           fi
