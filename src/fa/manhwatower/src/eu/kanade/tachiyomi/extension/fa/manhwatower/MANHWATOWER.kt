@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.extension.fa.manhwatower
 
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.await
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -14,10 +15,11 @@ import keiyoushi.utils.asJsoup
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
+import org.jsoup.nodes.Document
 
 @Source
 class MANHWATOWER(
@@ -35,26 +37,48 @@ class MANHWATOWER(
         .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
 
-    // Cache for all mangas loaded from Latest
-    private val cacheMutex = Mutex()
-    private val cachedMangas = LinkedHashMap<String, SManga>()
-    private var lastSequentialPageLoaded = 0
-    private var isAllLatestLoaded = false
+    // --- Shared helpers ---
+
+    // The site shows the English title as an <h3> on cards, but some are written with underscores.
+    // When it is missing, the English title is rebuilt from the URL slug.
+    private fun titleFromUrl(url: String): String = url.trimEnd('/').substringAfterLast('/').replace('_', ' ').trim()
+
+    private fun parseMangaCards(document: Document): List<SManga> = document.select(".card").mapNotNull { element ->
+        val link = element.selectFirst("a[href]")?.attr("href")
+            ?: element.parent()?.takeIf { it.tagName() == "a" }?.attr("href")
+            ?: return@mapNotNull null
+
+        if (!link.contains("/Manhwa/")) return@mapNotNull null
+
+        SManga.create().apply {
+            setUrlWithoutDomain(link)
+            title = element.selectFirst("h3")?.text()
+                ?.replace('_', ' ')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: titleFromUrl(link)
+            thumbnail_url = element.selectFirst("img")?.attr("src")
+        }
+    }.distinctBy { it.url }
+
+    private fun hasNextPage(document: Document): Boolean = document.selectFirst(".custom-pagination li:not(.disabled) a:contains(›)") != null
 
     // --- Popular Manga ---
     override suspend fun getPopularManga(page: Int): MangasPage {
         val request = GET(baseUrl, mt98Headers)
         val document = client.newCall(request).await().asJsoup()
 
-        val mangas = document.select(".swiper-slide .manhwa-card").mapNotNull { element ->
+        val mangas = document.select(".swiper-slide:not(.swiper-slide-duplicate) .manhwa-card").mapNotNull { element ->
             val link = element.selectFirst("a")?.attr("href") ?: return@mapNotNull null
 
             SManga.create().apply {
-                title = element.selectFirst(".title-overlay")?.text() ?: "Unknown"
                 setUrlWithoutDomain(link)
+                // The slider only shows the Persian title, so the English one comes from the URL
+                title = titleFromUrl(link)
                 thumbnail_url = element.selectFirst("img")?.attr("src")
             }
-        }
+        }.distinctBy { it.url }
+
         return MangasPage(mangas, false)
     }
 
@@ -63,60 +87,56 @@ class MANHWATOWER(
         val request = GET("$baseUrl/page/$page", mt98Headers)
         val document = client.newCall(request).await().asJsoup()
 
-        val mangas = document.select(".card").mapNotNull { element ->
-            val link = element.selectFirst("a")?.attr("href")
-                ?: element.parent()?.takeIf { it.tagName() == "a" }?.attr("href")
-                ?: return@mapNotNull null
-
-            SManga.create().apply {
-                title = element.selectFirst(".card-title")?.text() ?: "Unknown"
-                setUrlWithoutDomain(link)
-                thumbnail_url = element.selectFirst("img")?.attr("src")
-            }
-        }
-
-        val hasNextPage = document.selectFirst(".pagination-wrapper .custom-pagination li a:contains(›)") != null
-
-        synchronized(cachedMangas) {
-            for (manga in mangas) {
-                cachedMangas[manga.url] = manga
-            }
-            if (page == lastSequentialPageLoaded + 1) {
-                lastSequentialPageLoaded = page
-            }
-            if (!hasNextPage || mangas.isEmpty()) {
-                isAllLatestLoaded = true
-            }
-        }
-
-        return MangasPage(mangas, hasNextPage)
+        return MangasPage(parseMangaCards(document), hasNextPage(document))
     }
 
-    // --- Search Manga (Fetches All Latest Pages Then Filters Locally) ---
+    // --- Search Manga (uses the site's own search and genre pages) ---
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        cacheMutex.withLock {
-            // Safety cap of 200 pages to prevent infinite loops if site HTML changes
-            var safetyCounter = 0
-            while (!isAllLatestLoaded && safetyCounter < 200) {
-                val nextPage = lastSequentialPageLoaded + 1
-                getLatestUpdates(nextPage)
-                safetyCounter++
-            }
-        }
-
         val cleanQuery = query.trim()
-        val filteredMangas = synchronized(cachedMangas) {
-            if (cleanQuery.isEmpty()) {
-                cachedMangas.values.toList()
-            } else {
-                cachedMangas.values.filter { manga ->
-                    manga.title.contains(cleanQuery, ignoreCase = true)
+
+        val genres = filters.filterIsInstance<GenreFilter>().firstOrNull()
+            ?.state
+            ?.filter { it.state }
+            ?.map { it.slug }
+            .orEmpty()
+        val status = filters.filterIsInstance<StatusFilter>().firstOrNull()?.state ?: 0
+
+        val url = if (genres.isNotEmpty()) {
+            // gener.php?slugs=action,fantasy&sort=newest&page=1
+            "$baseUrl/gener.php".toHttpUrl().newBuilder()
+                .addQueryParameter("slugs", genres.joinToString(","))
+                .addQueryParameter("sort", "newest")
+                .addQueryParameter("page", page.toString())
+                .build()
+        } else {
+            // search.php?Search=...&sort=newest&status=1&page=1 ("." lists everything, like the site's own menu links)
+            "$baseUrl/search.php".toHttpUrl().newBuilder()
+                .addQueryParameter("Search", cleanQuery.ifEmpty { "." })
+                .addQueryParameter("sort", "newest")
+                .apply {
+                    if (status > 0) addQueryParameter("status", status.toString())
                 }
-            }
+                .addQueryParameter("page", page.toString())
+                .build()
         }
 
-        return MangasPage(filteredMangas, false)
+        val document = client.newCall(GET(url, mt98Headers)).await().asJsoup()
+        var mangas = parseMangaCards(document)
+
+        // The genre page has no text search, so a typed query narrows the page locally
+        if (genres.isNotEmpty() && cleanQuery.isNotEmpty()) {
+            mangas = mangas.filter { it.title.contains(cleanQuery, ignoreCase = true) }
+        }
+
+        return MangasPage(mangas, hasNextPage(document))
     }
+
+    // --- Filters ---
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        Filter.Header("Status is ignored when a genre is selected"),
+        StatusFilter(),
+        GenreFilter(GENRES.map { GenreCheckBox(it.first, it.second) }),
+    )
 
     // --- Manga Details & Chapters ---
     override suspend fun fetchMangaUpdate(
@@ -135,11 +155,22 @@ class MANHWATOWER(
             if (fetchDetails) {
                 updatedManga = SManga.create().apply {
                     url = manga.url
-                    title = document.selectFirst("h1.display-6")?.text() ?: manga.title
+                    // English title sits in the grey <h2> under the Persian <h1>
+                    title = document.selectFirst("h2.text-white-50")?.text()
+                        ?.replace('_', ' ')
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: titleFromUrl(manga.url)
                     thumbnail_url = document.selectFirst("img#poster")?.attr("src") ?: manga.thumbnail_url
                     description = document.selectFirst("p.kholase, p.lead")?.text()
                     genre = document.select("span.genre-tag").joinToString { it.text() }
-                    status = SManga.UNKNOWN
+
+                    val statusText = document.selectFirst("span.badge.px-4.py-3")?.text().orEmpty()
+                    status = when {
+                        statusText.contains("در حال پخش") -> SManga.ONGOING
+                        statusText.contains("پایان") -> SManga.COMPLETED
+                        else -> SManga.UNKNOWN
+                    }
                 }
             }
 
@@ -248,3 +279,49 @@ class MANHWATOWER(
 
     override fun getImageRequest(page: Page): Request = GET(page.imageUrl!!, headers)
 }
+
+private class GenreCheckBox(name: String, val slug: String) : Filter.CheckBox(name)
+
+private class GenreFilter(genres: List<GenreCheckBox>) : Filter.Group<GenreCheckBox>("Genre", genres)
+
+private class StatusFilter : Filter.Select<String>("Status", arrayOf("All", "Ongoing", "Completed"))
+
+// Genre name to the slug used by the site's gener.php page
+private val GENRES = listOf(
+    "Action" to "action",
+    "Adventure" to "adventure",
+    "Anti-Hero" to "anti-hero",
+    "Apocalyptic" to "apocalyptic",
+    "Artificial Intelligence" to "artificial-intelligence",
+    "Comedy" to "comedy",
+    "Crime" to "crime",
+    "Drama" to "drama",
+    "Dungeon" to "dungeon",
+    "Fantasy" to "fantasy",
+    "Game" to "game",
+    "Historical" to "historical",
+    "Horror" to "horror",
+    "Isekai" to "isekai",
+    "Mafia" to "mafia",
+    "Magic" to "magic",
+    "Maid" to "maid",
+    "Martial Arts" to "martial-arts",
+    "Medical" to "medical",
+    "Modern" to "modern",
+    "Mystery" to "mystery",
+    "Police" to "police",
+    "Reincarnation" to "reincarnation",
+    "Revenge" to "revenge",
+    "Romance" to "romance",
+    "School" to "school",
+    "Slice of Life" to "slice-of-life",
+    "Special Powers" to "special-powers",
+    "Sports" to "sports",
+    "Super Power" to "super-power",
+    "Superhero" to "superhero",
+    "System" to "system",
+    "Vampire" to "vampire",
+    "Virtual Reality" to "virtual-reality",
+    "War" to "war",
+    "Zombie" to "zombie",
+)
