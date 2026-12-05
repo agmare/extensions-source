@@ -20,7 +20,10 @@ import okhttp3.Headers
 import okhttp3.Request
 
 @Source
-class MANHWATOWER : KeiSource() {
+class MANHWATOWER(
+    override val lang: String,
+    override val id: Long,
+) : KeiSource() {
 
     override val supportsLatest = true
 
