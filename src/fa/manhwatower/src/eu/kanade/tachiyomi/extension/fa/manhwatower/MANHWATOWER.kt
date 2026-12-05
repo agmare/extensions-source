@@ -7,9 +7,9 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -20,13 +20,7 @@ import okhttp3.Headers
 import okhttp3.Request
 
 @Source
-class MANHWATOWER(
-    override val lang: String,
-    override val id: Long,
-) : KeiSource() {
-
-    override val name = "Manhwa Tower"
-    override val baseUrl = "https://mt98.ir"
+class MANHWATOWER : KeiSource() {
 
     override val supportsLatest = true
 
@@ -246,11 +240,5 @@ class MANHWATOWER(
         return pages
     }
 
-    override fun imageRequest(page: Page): Request {
-        val imageHeaders = mt98Headers.newBuilder()
-            .set("Referer", "https://mt98.ir/")
-            .build()
-
-        return GET(page.imageUrl!!, imageHeaders)
-    }
+    override fun getImageRequest(page: Page): Request = GET(page.imageUrl!!, headers)
 }
