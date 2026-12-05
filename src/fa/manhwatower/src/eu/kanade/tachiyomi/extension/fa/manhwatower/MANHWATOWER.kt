@@ -16,7 +16,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
-import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import org.jsoup.nodes.Document
@@ -31,11 +30,6 @@ class MANHWATOWER(
     override val baseUrl = "https://mt98.ir"
 
     override val supportsLatest = true
-
-    private val mt98Headers: Headers = Headers.Builder()
-        .add("Referer", "https://mt98.ir")
-        .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .build()
 
     // --- Shared helpers ---
 
@@ -61,11 +55,14 @@ class MANHWATOWER(
         }
     }.distinctBy { it.url }
 
-    private fun hasNextPage(document: Document): Boolean = document.selectFirst(".custom-pagination li:not(.disabled) a:contains(›)") != null
+    // Home uses "›" in .custom-pagination; genre/search pages use a Bootstrap pager ("بعدی") plus <link rel="next">
+    private fun hasNextPage(document: Document): Boolean = document.selectFirst(
+        "link[rel=next], .custom-pagination li:not(.disabled) a:contains(›), .pagination li:not(.disabled) a:contains(بعدی)",
+    ) != null
 
     // --- Popular Manga ---
     override suspend fun getPopularManga(page: Int): MangasPage {
-        val request = GET(baseUrl, mt98Headers)
+        val request = GET(baseUrl, headers)
         val document = client.newCall(request).await().asJsoup()
 
         val mangas = document.select(".swiper-slide:not(.swiper-slide-duplicate) .manhwa-card").mapNotNull { element ->
@@ -84,7 +81,7 @@ class MANHWATOWER(
 
     // --- Latest Manga ---
     override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val request = GET("$baseUrl/page/$page", mt98Headers)
+        val request = GET("$baseUrl/page/$page", headers)
         val document = client.newCall(request).await().asJsoup()
 
         return MangasPage(parseMangaCards(document), hasNextPage(document))
@@ -99,28 +96,27 @@ class MANHWATOWER(
             ?.filter { it.state }
             ?.map { it.slug }
             .orEmpty()
-        val status = filters.filterIsInstance<StatusFilter>().firstOrNull()?.state ?: 0
+        val status = STATUSES[filters.filterIsInstance<StatusFilter>().firstOrNull()?.state ?: 0].second
+        val sort = SORTS[filters.filterIsInstance<SortFilter>().firstOrNull()?.state ?: 0].second
 
         val url = if (genres.isNotEmpty()) {
-            // gener.php?slugs=action,fantasy&sort=newest&page=1
+            // gener.php?slugs=action,fantasy&sort=newest&page=1 (this page only knows three sort values)
             "$baseUrl/gener.php".toHttpUrl().newBuilder()
                 .addQueryParameter("slugs", genres.joinToString(","))
-                .addQueryParameter("sort", "newest")
+                .addQueryParameter("sort", if (sort in GENRE_PAGE_SORTS) sort else "newest")
                 .addQueryParameter("page", page.toString())
                 .build()
         } else {
-            // search.php?Search=...&sort=newest&status=1&page=1 ("." lists everything, like the site's own menu links)
+            // search.php?Search=...&status=0&sort=newest&page=1 ("." lists everything, like the site's own menu links)
             "$baseUrl/search.php".toHttpUrl().newBuilder()
                 .addQueryParameter("Search", cleanQuery.ifEmpty { "." })
-                .addQueryParameter("sort", "newest")
-                .apply {
-                    if (status > 0) addQueryParameter("status", status.toString())
-                }
+                .addQueryParameter("status", status)
+                .addQueryParameter("sort", sort)
                 .addQueryParameter("page", page.toString())
                 .build()
         }
 
-        val document = client.newCall(GET(url, mt98Headers)).await().asJsoup()
+        val document = client.newCall(GET(url, headers)).await().asJsoup()
         var mangas = parseMangaCards(document)
 
         // The genre page has no text search, so a typed query narrows the page locally
@@ -133,7 +129,8 @@ class MANHWATOWER(
 
     // --- Filters ---
     override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        Filter.Header("Status is ignored when a genre is selected"),
+        Filter.Header("With a genre selected, Status is ignored and only 3 sort options apply"),
+        SortFilter(),
         StatusFilter(),
         GenreFilter(GENRES.map { GenreCheckBox(it.first, it.second) }),
     )
@@ -149,7 +146,7 @@ class MANHWATOWER(
         var updatedChapters = chapters
 
         if (fetchDetails || fetchChapters) {
-            val request = GET(baseUrl + manga.url, mt98Headers)
+            val request = GET(baseUrl + manga.url, headers)
             val document = client.newCall(request).await().asJsoup()
 
             if (fetchDetails) {
@@ -220,7 +217,7 @@ class MANHWATOWER(
             val cleanServer = server.trimEnd('/')
 
             val hdUrl = "$cleanServer//$mangaName/$chapNum/HD/1.webp"
-            val hdReq = Request.Builder().head().url(hdUrl).headers(mt98Headers).build()
+            val hdReq = Request.Builder().head().url(hdUrl).headers(headers).build()
 
             if (client.newCall(hdReq).await().isSuccessful) {
                 activeServer = cleanServer
@@ -230,7 +227,7 @@ class MANHWATOWER(
             }
 
             val sdUrl = "$cleanServer//$mangaName/$chapNum/1.webp"
-            val sdReq = Request.Builder().head().url(sdUrl).headers(mt98Headers).build()
+            val sdReq = Request.Builder().head().url(sdUrl).headers(headers).build()
 
             if (client.newCall(sdReq).await().isSuccessful) {
                 activeServer = cleanServer
@@ -255,7 +252,7 @@ class MANHWATOWER(
                 val deferreds = batch.map { p ->
                     async {
                         val imgUrl = "$activeServer//$mangaName/$chapNum/$qualityPath$p.webp"
-                        val req = Request.Builder().head().url(imgUrl).headers(mt98Headers).build()
+                        val req = Request.Builder().head().url(imgUrl).headers(headers).build()
                         val isSuccess = client.newCall(req).await().isSuccessful
                         p to (if (isSuccess) imgUrl else null)
                     }
@@ -284,7 +281,32 @@ private class GenreCheckBox(name: String, val slug: String) : Filter.CheckBox(na
 
 private class GenreFilter(genres: List<GenreCheckBox>) : Filter.Group<GenreCheckBox>("Genre", genres)
 
-private class StatusFilter : Filter.Select<String>("Status", arrayOf("All", "Ongoing", "Completed"))
+private class StatusFilter : Filter.Select<String>("Status", STATUSES.map { it.first }.toTypedArray())
+
+private class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.first }.toTypedArray())
+
+// Label to the value of the `status` parameter on search.php
+private val STATUSES = listOf(
+    "All" to "0",
+    "Ongoing" to "1",
+    "Completed" to "2",
+    "Season finished" to "5",
+    "Paused (English team)" to "3",
+    "Paused (Persian team)" to "4",
+)
+
+// Label to the value of the `sort` parameter on search.php
+private val SORTS = listOf(
+    "Latest update" to "newest",
+    "Oldest update" to "oldest",
+    "Title A-Z (Persian)" to "az",
+    "Title Z-A (Persian)" to "za",
+    "Most chapters" to "chapters",
+    "Fewest chapters" to "chapters_asc",
+)
+
+// gener.php only offers these sort values
+private val GENRE_PAGE_SORTS = setOf("newest", "az", "chapters")
 
 // Genre name to the slug used by the site's gener.php page
 private val GENRES = listOf(
