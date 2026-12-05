@@ -25,6 +25,9 @@ class MANHWATOWER(
     override val id: Long,
 ) : KeiSource() {
 
+    override val name = "Manhwa Tower"
+    override val baseUrl = "https://mt98.ir"
+
     override val supportsLatest = true
 
     private val mt98Headers: Headers = Headers.Builder()
