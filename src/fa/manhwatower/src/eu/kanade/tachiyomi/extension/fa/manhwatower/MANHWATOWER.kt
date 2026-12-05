@@ -135,7 +135,7 @@ class MANHWATOWER(
             if (fetchDetails) {
                 updatedManga = SManga.create().apply {
                     url = manga.url
-                    title = document.selectFirst("h2.fs-5")?.text() ?: manga.title
+                    title = document.selectFirst("h1.display-6")?.text() ?: manga.title
                     thumbnail_url = document.selectFirst("img#poster")?.attr("src") ?: manga.thumbnail_url
                     description = document.selectFirst("p.kholase, p.lead")?.text()
                     genre = document.select("span.genre-tag").joinToString { it.text() }
