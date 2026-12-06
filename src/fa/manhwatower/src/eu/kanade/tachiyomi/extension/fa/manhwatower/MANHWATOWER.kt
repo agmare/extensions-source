@@ -9,6 +9,9 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
@@ -17,8 +20,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.nodes.Document
+import kotlin.time.Duration.Companion.seconds
 
 @Source
 class MANHWATOWER(
@@ -30,6 +35,9 @@ class MANHWATOWER(
     override val baseUrl = "https://mt98.ir"
 
     override val supportsLatest = true
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
+        rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
 
     // --- Shared helpers ---
 
@@ -62,8 +70,7 @@ class MANHWATOWER(
 
     // --- Popular Manga ---
     override suspend fun getPopularManga(page: Int): MangasPage {
-        val request = GET(baseUrl, headers)
-        val document = client.newCall(request).await().asJsoup()
+        val document = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
 
         val mangas = document.select(".swiper-slide:not(.swiper-slide-duplicate) .manhwa-card").mapNotNull { element ->
             val link = element.selectFirst("a")?.attr("href") ?: return@mapNotNull null
@@ -81,8 +88,7 @@ class MANHWATOWER(
 
     // --- Latest Manga ---
     override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val request = GET("$baseUrl/page/$page", headers)
-        val document = client.newCall(request).await().asJsoup()
+        val document = client.get("$baseUrl/page/$page", Fetch.DOCUMENT).asJsoup()
 
         return MangasPage(parseMangaCards(document), hasNextPage(document))
     }
@@ -116,7 +122,7 @@ class MANHWATOWER(
                 .build()
         }
 
-        val document = client.newCall(GET(url, headers)).await().asJsoup()
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
         var mangas = parseMangaCards(document)
 
         // The genre page has no text search, so a typed query narrows the page locally
@@ -146,8 +152,7 @@ class MANHWATOWER(
         var updatedChapters = chapters
 
         if (fetchDetails || fetchChapters) {
-            val request = GET(baseUrl + manga.url, headers)
-            val document = client.newCall(request).await().asJsoup()
+            val document = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
 
             if (fetchDetails) {
                 updatedManga = SManga.create().apply {
