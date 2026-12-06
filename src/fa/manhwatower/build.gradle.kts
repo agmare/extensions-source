@@ -7,7 +7,7 @@ plugins {
 keiyoushi {
     name = "Manhwa Tower"
     libVersion = "1.6"
-    versionCode = 9
+    versionCode = 10
 
     source {
         name = "Manhwa Tower"

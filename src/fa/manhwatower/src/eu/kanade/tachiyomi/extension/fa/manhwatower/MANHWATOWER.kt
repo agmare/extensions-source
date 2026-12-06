@@ -460,23 +460,37 @@ private val STATUS_TEXTS = mapOf(
 
 private fun queryTokens(query: String): List<String> = normalize(query).split(' ').filter { it.isNotEmpty() }
 
-// Lower case, Arabic letters and digits turned into the Persian/Latin ones, punctuation and half-spaces removed
+// Makes Persian and Arabic spellings equal, so "آ" matches "ا", "ي" matches "ی" and so on
 private fun normalize(text: String): String {
-    val folded = text.lowercase()
-        .replace('\u064A', '\u06CC')
-        .replace('\u0643', '\u06A9')
-        .replace("\u200C", "")
+    val folded = buildString {
+        for (char in text.lowercase()) {
+            when (char) {
+                // half-space, tatweel and short vowel marks are dropped
+                '\u200C', '\u0640', in '\u064B'..'\u065F', '\u0670' -> Unit
 
-    val digits = buildString {
-        for (char in folded) {
-            val mapped = when (char) {
-                in '\u06F0'..'\u06F9' -> '0' + (char - '\u06F0')
-                in '\u0660'..'\u0669' -> '0' + (char - '\u0660')
-                else -> char
+                // alef with madda, hamza or wasla: آ أ إ ٱ -> ا
+                '\u0622', '\u0623', '\u0625', '\u0671' -> append('\u0627')
+
+                // ؤ -> و
+                '\u0624' -> append('\u0648')
+
+                // ئ ى ي -> ی
+                '\u0626', '\u0649', '\u064A' -> append('\u06CC')
+
+                // ة ۀ ھ -> ه
+                '\u0629', '\u06C0', '\u06BE' -> append('\u0647')
+
+                // ك -> ک
+                '\u0643' -> append('\u06A9')
+
+                // Persian and Arabic digits -> 0-9
+                in '\u06F0'..'\u06F9' -> append('0' + (char - '\u06F0'))
+                in '\u0660'..'\u0669' -> append('0' + (char - '\u0660'))
+
+                else -> append(char)
             }
-            append(mapped)
         }
     }
 
-    return digits.replace(NON_WORD_REGEX, " ").replace(SPACES_REGEX, " ").trim()
+    return folded.replace(NON_WORD_REGEX, " ").replace(SPACES_REGEX, " ").trim()
 }
