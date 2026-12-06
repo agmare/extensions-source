@@ -36,8 +36,7 @@ class MANHWATOWER(
 
     override val supportsLatest = true
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
-        rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
 
     // --- Shared helpers ---
 
