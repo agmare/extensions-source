@@ -36,7 +36,12 @@ class MANHWATOWER(
 
     override val supportsLatest = true
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder {
+        rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
+        // search.php answers HTTP 429 after a few quick searches, so it gets its own slow pace
+        rateLimit(permits = 1, period = 15.seconds) { it.host == "mt98.ir" && it.encodedPath == "/search.php" }
+        return this
+    }
 
     // --- Shared helpers ---
 
@@ -121,7 +126,14 @@ class MANHWATOWER(
                 .build()
         }
 
-        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
+        val response = client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
+        if (!response.isSuccessful) {
+            val code = response.code
+            response.close()
+            if (code == 429) error("mt98.ir is limiting searches (HTTP 429). Wait a few minutes, then search again.")
+            error("mt98.ir answered HTTP $code")
+        }
+        val document = response.asJsoup()
         var mangas = parseMangaCards(document)
 
         // The genre page has no text search, so a typed query narrows the page locally
