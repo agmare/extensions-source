@@ -170,8 +170,8 @@ final_extensions.extend(ext for ext, _, _, _ in new_extensions)
 final_extensions.sort(key=lambda ext: ext.packageName)
 
 index = index_pb2.Index(
-    name="Manhwa Tower Repo",
-    badgeLabel="MT",
+    name="Open-source IRAN",
+    badgeLabel="OSIR",
     signingKey="87462c3bb726e39f076634c2c5c0dd078536d68531aa0379943bb711d7035f2a",
     contact=index_pb2.Contact(
         website="https://github.com/agmare/extensions",
