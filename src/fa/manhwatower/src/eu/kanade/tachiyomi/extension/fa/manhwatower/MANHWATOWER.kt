@@ -18,6 +18,8 @@ import keiyoushi.utils.asJsoup
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -36,11 +38,56 @@ class MANHWATOWER(
 
     override val supportsLatest = true
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder {
-        rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
-        // search.php answers HTTP 429 after a few quick searches, so it gets its own slow pace
-        rateLimit(permits = 1, period = 15.seconds) { it.host == "mt98.ir" && it.encodedPath == "/search.php" }
-        return this
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(permits = 2, period = 1.seconds) { it.host == "mt98.ir" }
+
+    // search.php answers HTTP 429 with "Retry-After: 900" after a few searches; no request is sent while that lasts
+    @Volatile
+    private var searchBlockedUntil = 0L
+
+    // Offline index of every title, built from the Latest pages and used while search.php is blocked
+    private val indexMutex = Mutex()
+    private var index: List<IndexedManga> = emptyList()
+    private var indexBuiltAt = 0L
+
+    private suspend fun getIndex(): List<IndexedManga> = indexMutex.withLock {
+        if (index.isEmpty() || System.currentTimeMillis() - indexBuiltAt > INDEX_MAX_AGE_MS) {
+            val entries = LinkedHashMap<String, IndexedManga>()
+            var page = 1
+            while (page <= MAX_INDEX_PAGES) {
+                val document = client.get("$baseUrl/page/$page", Fetch.DOCUMENT).asJsoup()
+                val pageEntries = parseCardEntries(document)
+                pageEntries.forEach { entries.putIfAbsent(it.manga.url, it) }
+                if (pageEntries.isEmpty() || !hasNextPage(document)) break
+                page++
+            }
+            index = entries.values.toList()
+            indexBuiltAt = System.currentTimeMillis()
+        }
+        index
+    }
+
+    // Works like the site's search: Persian or English, any part of the name, every word has to match
+    private suspend fun localSearch(query: String, status: String, sort: String, page: Int): MangasPage {
+        // Everything comes back at once, so a later page has nothing new
+        if (page > 1) return MangasPage(emptyList(), false)
+
+        val tokens = queryTokens(query)
+        val statusText = STATUS_TEXTS[status]
+
+        val matches = getIndex().filter { entry ->
+            tokens.all { it in entry.searchText } && (statusText == null || entry.status.contains(statusText))
+        }
+
+        val sorted = when (sort) {
+            "oldest" -> matches.reversed()
+            "az" -> matches.sortedBy { it.persianTitle }
+            "za" -> matches.sortedByDescending { it.persianTitle }
+            "chapters" -> matches.sortedByDescending { it.chapters }
+            "chapters_asc" -> matches.sortedBy { it.chapters }
+            else -> matches
+        }
+
+        return MangasPage(sorted.map { it.manga }, false)
     }
 
     // --- Shared helpers ---
@@ -49,14 +96,14 @@ class MANHWATOWER(
     // When it is missing, the English title is rebuilt from the URL slug.
     private fun titleFromUrl(url: String): String = url.trimEnd('/').substringAfterLast('/').replace('_', ' ').trim()
 
-    private fun parseMangaCards(document: Document): List<SManga> = document.select(".card").mapNotNull { element ->
+    private fun parseCardEntries(document: Document): List<IndexedManga> = document.select(".card").mapNotNull { element ->
         val link = element.selectFirst("a[href]")?.attr("href")
             ?: element.parent()?.takeIf { it.tagName() == "a" }?.attr("href")
             ?: return@mapNotNull null
 
         if (!link.contains("/Manhwa/")) return@mapNotNull null
 
-        SManga.create().apply {
+        val manga = SManga.create().apply {
             setUrlWithoutDomain(link)
             title = element.selectFirst("h3")?.text()
                 ?.replace('_', ' ')
@@ -65,7 +112,18 @@ class MANHWATOWER(
                 ?: titleFromUrl(link)
             thumbnail_url = element.selectFirst("img")?.attr("src")
         }
-    }.distinctBy { it.url }
+        val persianTitle = element.selectFirst("h2.card-title")?.text().orEmpty()
+
+        IndexedManga(
+            manga = manga,
+            status = element.selectFirst(".status-badge")?.text().orEmpty(),
+            chapters = CHAPTER_REGEX.find(element.text())?.groupValues?.get(1)?.toIntOrNull() ?: 0,
+            persianTitle = persianTitle,
+            searchText = normalize("${manga.title} $persianTitle ${titleFromUrl(link)}"),
+        )
+    }.distinctBy { it.manga.url }
+
+    private fun parseMangaCards(document: Document): List<SManga> = parseCardEntries(document).map { it.manga }
 
     // Home uses "›" in .custom-pagination; genre/search pages use a Bootstrap pager ("بعدی") plus <link rel="next">
     private fun hasNextPage(document: Document): Boolean = document.selectFirst(
@@ -97,7 +155,7 @@ class MANHWATOWER(
         return MangasPage(parseMangaCards(document), hasNextPage(document))
     }
 
-    // --- Search Manga (uses the site's own search and genre pages) ---
+    // --- Search Manga (the site's search first, the offline index when the site blocks it) ---
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val cleanQuery = query.trim()
 
@@ -109,39 +167,51 @@ class MANHWATOWER(
         val status = STATUSES[filters.filterIsInstance<StatusFilter>().firstOrNull()?.state ?: 0].second
         val sort = SORTS[filters.filterIsInstance<SortFilter>().firstOrNull()?.state ?: 0].second
 
-        val url = if (genres.isNotEmpty()) {
+        if (genres.isNotEmpty()) {
             // gener.php?slugs=action,fantasy&sort=newest&page=1 (this page only knows three sort values)
-            "$baseUrl/gener.php".toHttpUrl().newBuilder()
+            val genreUrl = "$baseUrl/gener.php".toHttpUrl().newBuilder()
                 .addQueryParameter("slugs", genres.joinToString(","))
                 .addQueryParameter("sort", if (sort in GENRE_PAGE_SORTS) sort else "newest")
                 .addQueryParameter("page", page.toString())
                 .build()
-        } else {
-            // search.php?Search=...&status=0&sort=newest&page=1 ("." lists everything, like the site's own menu links)
-            "$baseUrl/search.php".toHttpUrl().newBuilder()
-                .addQueryParameter("Search", cleanQuery.ifEmpty { "." })
-                .addQueryParameter("status", status)
-                .addQueryParameter("sort", sort)
-                .addQueryParameter("page", page.toString())
-                .build()
+
+            val document = client.get(genreUrl, Fetch.DOCUMENT).asJsoup()
+            var entries = parseCardEntries(document)
+
+            // The genre page has no text search, so a typed query narrows the page locally
+            val tokens = queryTokens(cleanQuery)
+            if (tokens.isNotEmpty()) {
+                entries = entries.filter { entry -> tokens.all { it in entry.searchText } }
+            }
+
+            return MangasPage(entries.map { it.manga }, hasNextPage(document))
         }
 
-        val response = client.get(url, Fetch.DOCUMENT, ensureSuccess = false)
+        if (System.currentTimeMillis() < searchBlockedUntil) return localSearch(cleanQuery, status, sort, page)
+
+        // search.php?Search=...&status=0&sort=newest&page=1 ("." lists everything, like the site's own menu links)
+        val searchUrl = "$baseUrl/search.php".toHttpUrl().newBuilder()
+            .addQueryParameter("Search", cleanQuery.ifEmpty { "." })
+            .addQueryParameter("status", status)
+            .addQueryParameter("sort", sort)
+            .addQueryParameter("page", page.toString())
+            .build()
+
+        val response = client.get(searchUrl, Fetch.DOCUMENT, ensureSuccess = false)
+        if (response.code == 429) {
+            val retryAfter = response.header("Retry-After")?.toLongOrNull() ?: 900L
+            response.close()
+            searchBlockedUntil = System.currentTimeMillis() + retryAfter * 1000
+            return localSearch(cleanQuery, status, sort, page)
+        }
         if (!response.isSuccessful) {
             val code = response.code
             response.close()
-            if (code == 429) error("mt98.ir is limiting searches (HTTP 429). Wait a few minutes, then search again.")
             error("mt98.ir answered HTTP $code")
         }
+
         val document = response.asJsoup()
-        var mangas = parseMangaCards(document)
-
-        // The genre page has no text search, so a typed query narrows the page locally
-        if (genres.isNotEmpty() && cleanQuery.isNotEmpty()) {
-            mangas = mangas.filter { it.title.contains(cleanQuery, ignoreCase = true) }
-        }
-
-        return MangasPage(mangas, hasNextPage(document))
+        return MangasPage(parseMangaCards(document), hasNextPage(document))
     }
 
     // --- Filters ---
@@ -363,3 +433,50 @@ private val GENRES = listOf(
     "War" to "war",
     "Zombie" to "zombie",
 )
+
+private class IndexedManga(
+    val manga: SManga,
+    val status: String,
+    val chapters: Int,
+    val persianTitle: String,
+    val searchText: String,
+)
+
+private const val INDEX_MAX_AGE_MS = 30 * 60 * 1000L
+private const val MAX_INDEX_PAGES = 200
+
+private val CHAPTER_REGEX = Regex("""آخرین قسمت منتشر شده:\s*(\d+)""")
+private val NON_WORD_REGEX = Regex("""[^\p{L}\p{N}\s]""")
+private val SPACES_REGEX = Regex("""\s+""")
+
+// What the status badge says on a card, by the value the site's status filter uses
+private val STATUS_TEXTS = mapOf(
+    "1" to "در حال پخش",
+    "2" to "پایان یافته",
+    "5" to "پایان فصل",
+    "3" to "توقف تیم انگلیسی",
+    "4" to "توقف تیم فارسی",
+)
+
+private fun queryTokens(query: String): List<String> = normalize(query).split(' ').filter { it.isNotEmpty() }
+
+// Lower case, Arabic letters and digits turned into the Persian/Latin ones, punctuation and half-spaces removed
+private fun normalize(text: String): String {
+    val folded = text.lowercase()
+        .replace('\u064A', '\u06CC')
+        .replace('\u0643', '\u06A9')
+        .replace("\u200C", "")
+
+    val digits = buildString {
+        for (char in folded) {
+            val mapped = when (char) {
+                in '\u06F0'..'\u06F9' -> '0' + (char - '\u06F0')
+                in '\u0660'..'\u0669' -> '0' + (char - '\u0660')
+                else -> char
+            }
+            append(mapped)
+        }
+    }
+
+    return digits.replace(NON_WORD_REGEX, " ").replace(SPACES_REGEX, " ").trim()
+}
