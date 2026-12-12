@@ -162,7 +162,7 @@ class Mangariom(
 
         val type = document.selectFirst(".summary-book-type")?.text()?.trim()
         val tags = document.select(".genres-content a").map { it.text().trim() }
-        genre = listOfNotNull(type) .plus(tags).filter { it.isNotEmpty() }.joinToString()
+        genre = listOfNotNull(type).plus(tags).filter { it.isNotEmpty() }.joinToString()
 
         author = document.select(".author-content a").joinToString { it.text() }.ifBlank { null }
         artist = document.select(".artist-content a").joinToString { it.text() }.ifBlank { null }
