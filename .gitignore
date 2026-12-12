@@ -1,6 +1,5 @@
 .gradle
 /local.properties
-src/fa/mangariom
 /.idea/workspace.xml
 .DS_Store
 build/
