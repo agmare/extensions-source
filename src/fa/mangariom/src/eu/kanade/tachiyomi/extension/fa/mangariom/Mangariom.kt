@@ -15,11 +15,16 @@ import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.jsonInstance
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import kotlin.time.Duration.Companion.seconds
@@ -61,11 +66,11 @@ class Mangariom(
         // The site's own text search (WordPress search, manga only). It has no filters.
         if (cleanQuery.isNotEmpty()) {
             val url = "$baseUrl/".toHttpUrl().newBuilder()
-                .apply {
-                    if (page > 1) addPathSegments("page/$page/")
-                }
                 .addQueryParameter("s", cleanQuery)
                 .addQueryParameter("post_type", "wp-manga")
+                .apply {
+                    if (page > 1) addQueryParameter("paged", page.toString())
+                }
                 .build()
 
             val document = client.get(url, Fetch.DOCUMENT).asJsoup()
@@ -178,28 +183,33 @@ class Mangariom(
         else -> SManga.UNKNOWN
     }
 
-    // The chapter list is not in the page: the site fills it in with an AJAX call.
-    // The standard WordPress "Madara" endpoints are tried one after the other.
+    // The chapter list is not in the page. The site loads it with
+    // POST /wp-admin/admin-ajax.php (action=get_chapter) one page at a time.
     private suspend fun loadChapters(document: Document, manga: SManga): List<SChapter> {
         val mangaUrl = (baseUrl + manga.url).trimEnd('/') + "/"
         val slug = manga.url.trimEnd('/').substringAfterLast('/')
         val mangaId = document.selectFirst("input#comment_post_ID")?.attr("value")?.takeIf { it.isNotBlank() }
             ?: POST_ID_REGEX.find(document.body().className())?.groupValues?.get(1)
 
-        val requests = buildList {
-            add(ajaxRequest("${mangaUrl}ajax/chapters/", mangaUrl, FormBody.Builder().build()))
-            if (mangaId != null) {
-                val body = FormBody.Builder()
-                    .add("action", "manga_get_chapters")
-                    .add("manga", mangaId)
-                    .build()
-                add(ajaxRequest("$baseUrl/wp-admin/admin-ajax.php", mangaUrl, body))
-            }
-        }
+        if (mangaId != null) {
+            val chapters = LinkedHashMap<String, SChapter>()
 
-        for (request in requests) {
-            val found = parseChapters(client.newCall(request).await().asJsoup(), slug)
-            if (found.isNotEmpty()) return found
+            for (chapPage in 0 until MAX_CHAPTER_PAGES) {
+                val body = FormBody.Builder()
+                    .add("action", "get_chapter")
+                    .add("manga_id", mangaId)
+                    .add("chap_page", chapPage.toString())
+                    .add("chap_order", "desc")
+                    .build()
+                val request = ajaxRequest("$baseUrl/wp-admin/admin-ajax.php", mangaUrl, body)
+                val text = client.newCall(request).await().use { it.body.string() }
+
+                // Stop at the first page that brings nothing new
+                val added = parseChapters(toDocument(text), slug).count { chapters.putIfAbsent(it.url, it) == null }
+                if (added == 0) break
+            }
+
+            if (chapters.isNotEmpty()) return chapters.values.sortedByDescending { it.chapter_number }
         }
 
         // Last resort: chapter links that are already inside the page
@@ -216,6 +226,29 @@ class Mangariom(
         .post(body)
         .fetch(Fetch.XHR.from(referer))
         .build()
+
+    // The answer can be plain HTML or JSON with HTML inside, so both are accepted
+    private fun toDocument(body: String): Document {
+        val trimmed = body.trim()
+        val html = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            runCatching {
+                val strings = mutableListOf<String>()
+                collectStrings(jsonInstance.parseToJsonElement(trimmed), strings)
+                strings.filter { it.contains('<') }.joinToString("\n")
+            }.getOrDefault(trimmed)
+        } else {
+            trimmed
+        }
+        return Jsoup.parseBodyFragment(html, baseUrl)
+    }
+
+    private fun collectStrings(element: JsonElement, out: MutableList<String>) {
+        when (element) {
+            is JsonObject -> element.values.forEach { collectStrings(it, out) }
+            is JsonArray -> element.forEach { collectStrings(it, out) }
+            is JsonPrimitive -> if (element.isString) out += element.content
+        }
+    }
 
     // Takes every link shaped like /all-books/<slug>/<number>/ so it works with any list markup
     private fun parseChapters(document: Document, slug: String): List<SChapter> {
@@ -253,7 +286,7 @@ class Mangariom(
         }
 
         if (images.isEmpty()) {
-            error("No images found. This chapter may need a login or a subscription on mangariom.top")
+            error("No images found. Log in on mangariom.top first: open this source in WebView, sign in at /login-or-register/, then try again.")
         }
 
         return images.mapIndexed { index, imageUrl -> Page(index, imageUrl = imageUrl) }
@@ -269,6 +302,8 @@ private class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.first
 private class StatusFilter : Filter.Select<String>("Translation status", TRANSLATE_STATUSES.map { it.first }.toTypedArray())
 
 private class TypeFilter : Filter.Select<String>("Type", MANGA_TYPES.map { it.first }.toTypedArray())
+
+private const val MAX_CHAPTER_PAGES = 100
 
 private const val CARD_SELECTOR = ".custom2-post-holder-item, .c-tabs-item__content"
 
