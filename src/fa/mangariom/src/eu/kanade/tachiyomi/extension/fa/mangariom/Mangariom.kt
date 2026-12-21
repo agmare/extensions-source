@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.extension.fa.mangariom
 
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
@@ -135,7 +136,7 @@ class Mangariom(
     ): SMangaUpdate {
         val document = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
 
-        val updatedChapters = if (fetchChapters) loadChapters(document, manga) else chapters
+        val updatedChapters = if (fetchChapters) loadChapters(document, manga, chapters) else chapters
         var updatedManga = manga
 
         if (fetchDetails) {
@@ -187,7 +188,7 @@ class Mangariom(
 
     // The chapter list is not in the page. The site loads it with
     // POST /wp-admin/admin-ajax.php (action=get_chapter) one page at a time.
-    private suspend fun loadChapters(document: Document, manga: SManga): List<SChapter> {
+    private suspend fun loadChapters(document: Document, manga: SManga, known: List<SChapter>): List<SChapter> {
         val mangaUrl = (baseUrl + manga.url).trimEnd('/') + "/"
         val slug = manga.url.trimEnd('/').substringAfterLast('/')
         val mangaId = document.selectFirst("input#comment_post_ID")?.attr("value")?.takeIf { it.isNotBlank() }
@@ -195,6 +196,10 @@ class Mangariom(
 
         if (mangaId != null) {
             val chapters = LinkedHashMap<String, SChapter>()
+
+            // Newest chapters come first, so once a page holds only chapters the app already has, the rest are known too
+            val knownUrls = known.map { it.url }.toSet()
+            val incremental = knownUrls.isNotEmpty() && !preferences.getBoolean(PREF_FULL_REFRESH, false)
 
             var totalPages: Int? = null
             var chapPage = 0
@@ -209,7 +214,10 @@ class Mangariom(
                 val text = client.newCall(request).await().use { it.body.string() }
                 val result = toDocument(text)
 
-                val added = parseChapters(result, slug).count { chapters.putIfAbsent(it.url, it) == null }
+                val pageChapters = parseChapters(result, slug)
+                if (incremental && pageChapters.isNotEmpty() && pageChapters.all { it.url in knownUrls }) break
+
+                val added = pageChapters.count { chapters.putIfAbsent(it.url, it) == null }
                 if (totalPages == null) {
                     totalPages = result.selectFirst(".goto-page-input")?.attr("data-total")?.toIntOrNull()
                 }
@@ -217,6 +225,8 @@ class Mangariom(
                 if (totalPages == null && chapPage > 0 && added == 0) break
                 chapPage++
             }
+
+            if (incremental) known.forEach { chapters.putIfAbsent(it.url, it) }
 
             if (chapters.isNotEmpty()) {
                 val paid = chapters.values.firstOrNull { it.name.startsWith(LOCK) }
@@ -390,6 +400,13 @@ class Mangariom(
             setDefaultValue(DEFAULT_SERVER)
             summary = "%s"
         }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_FULL_REFRESH
+            title = "Always load the full chapter list"
+            summary = "Off: only new chapters are downloaded on refresh (much less data). Turn on to refresh locks and dates of old chapters."
+            setDefaultValue(false)
+        }.also(screen::addPreference)
     }
 }
 
@@ -408,6 +425,7 @@ private class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.first
 private const val MAX_CHAPTER_PAGES = 200
 private const val LOCK = "🔒"
 private const val PREF_SERVER = "image_server"
+private const val PREF_FULL_REFRESH = "full_chapter_refresh"
 private const val DEFAULT_SERVER = "cdn_3"
 
 // Label to the value of `cdn`
