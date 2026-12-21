@@ -7,7 +7,7 @@ plugins {
 keiyoushi {
     name = "Mangariom"
     libVersion = "1.6"
-    versionCode = 3
+    versionCode = 4
 
     source {
         name = "Mangariom"
