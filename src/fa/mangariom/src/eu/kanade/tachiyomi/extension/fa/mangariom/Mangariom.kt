@@ -142,8 +142,13 @@ class Mangariom(
         if (fetchDetails) {
             updatedManga = parseDetails(document, manga)
             val locked = updatedChapters.count { it.name.startsWith(LOCK) }
-            if (locked > 0) {
-                updatedManga.description = "$LOCK Locked chapters: $locked\n\n${updatedManga.description.orEmpty()}"
+            val total = parseTotalChapters(document)
+            val notes = listOfNotNull(
+                if (total != null && updatedChapters.size < total) "⚠ Loaded ${updatedChapters.size} of $total chapters" else null,
+                if (locked > 0) "$LOCK Locked chapters: $locked" else null,
+            )
+            if (notes.isNotEmpty()) {
+                updatedManga.description = notes.joinToString("\n") + "\n\n" + updatedManga.description.orEmpty()
             }
         }
 
@@ -195,38 +200,19 @@ class Mangariom(
             ?: POST_ID_REGEX.find(document.body().className())?.groupValues?.get(1)
 
         if (mangaId != null) {
-            val chapters = LinkedHashMap<String, SChapter>()
-
-            // Newest chapters come first, so once a page holds only chapters the app already has, the rest are known too
+            // The series page states how many chapters exist, which tells whether the list is complete
+            val total = parseTotalChapters(document)
             val knownUrls = known.map { it.url }.toSet()
-            val incremental = knownUrls.isNotEmpty() && !preferences.getBoolean(PREF_FULL_REFRESH, false)
+            val tryIncremental = knownUrls.isNotEmpty() && !preferences.getBoolean(PREF_FULL_REFRESH, false)
 
-            var totalPages: Int? = null
-            var chapPage = 0
-            while (chapPage <= (totalPages ?: MAX_CHAPTER_PAGES)) {
-                val body = FormBody.Builder()
-                    .add("action", "get_chapter")
-                    .add("manga_id", mangaId)
-                    .add("chap_page", chapPage.toString())
-                    .add("chap_order", "desc")
-                    .build()
-                val request = ajaxRequest("$baseUrl/wp-admin/admin-ajax.php", mangaUrl, body)
-                val text = client.newCall(request).await().use { it.body.string() }
-                val result = toDocument(text)
-
-                val pageChapters = parseChapters(result, slug)
-                if (incremental && pageChapters.isNotEmpty() && pageChapters.all { it.url in knownUrls }) break
-
-                val added = pageChapters.count { chapters.putIfAbsent(it.url, it) == null }
-                if (totalPages == null) {
-                    totalPages = result.selectFirst(".goto-page-input")?.attr("data-total")?.toIntOrNull()
+            var chapters = fetchChapterPages(mangaId, mangaUrl, slug, if (tryIncremental) knownUrls else emptySet())
+            if (tryIncremental) {
+                known.forEach { chapters.putIfAbsent(it.url, it) }
+                // Fewer chapters than the site says: the quick refresh missed some, so load everything
+                if (total != null && chapters.size < total) {
+                    chapters = fetchChapterPages(mangaId, mangaUrl, slug, emptySet())
                 }
-                // Without a page count, stop at the first page that brings nothing new
-                if (totalPages == null && chapPage > 0 && added == 0) break
-                chapPage++
             }
-
-            if (incremental) known.forEach { chapters.putIfAbsent(it.url, it) }
 
             if (chapters.isNotEmpty()) {
                 val paid = chapters.values.firstOrNull { it.name.startsWith(LOCK) }
@@ -243,6 +229,43 @@ class Mangariom(
 
         error("Could not load the chapter list from mangariom.top")
     }
+
+    // Pages are newest first. With knownUrls, stops at the first page the app already has completely.
+    private suspend fun fetchChapterPages(mangaId: String, mangaUrl: String, slug: String, knownUrls: Set<String>): LinkedHashMap<String, SChapter> {
+        val chapters = LinkedHashMap<String, SChapter>()
+        var totalPages: Int? = null
+        var chapPage = 0
+
+        while (chapPage <= (totalPages ?: MAX_CHAPTER_PAGES)) {
+            val body = FormBody.Builder()
+                .add("action", "get_chapter")
+                .add("manga_id", mangaId)
+                .add("chap_page", chapPage.toString())
+                .add("chap_order", "desc")
+                .build()
+            val request = ajaxRequest("$baseUrl/wp-admin/admin-ajax.php", mangaUrl, body)
+            val text = client.newCall(request).await().use { it.body.string() }
+            val result = toDocument(text)
+
+            val pageChapters = parseChapters(result, slug)
+            if (knownUrls.isNotEmpty() && pageChapters.isNotEmpty() && pageChapters.all { it.url in knownUrls }) break
+
+            val added = pageChapters.count { chapters.putIfAbsent(it.url, it) == null }
+            if (totalPages == null) {
+                totalPages = result.selectFirst(".goto-page-input")?.attr("data-total")?.toIntOrNull()
+            }
+            // Without a page count, stop at the first page that brings nothing new
+            if (totalPages == null && chapPage > 0 && added == 0) break
+            chapPage++
+        }
+        return chapters
+    }
+
+    // "تعداد قسمت‌های قرار گرفته : 75" on the series page
+    private fun parseTotalChapters(document: Document): Int? = document.selectFirst(".chapter-listing-info-action-total-name")?.text()
+        ?.map { if (it.isDigit()) Character.digit(it, 10).toString() else it.toString() }
+        ?.joinToString("")
+        ?.let { TOTAL_REGEX.findAll(it).lastOrNull()?.value?.toIntOrNull() }
 
     private fun ajaxRequest(url: String, referer: String, body: FormBody): Request = Request.Builder()
         .url(url)
@@ -441,6 +464,7 @@ private const val CARD_SELECTOR = ".custom2-post-holder-item, .c-tabs-item__cont
 private val THUMB_SIZE_REGEX = Regex("""-\d+x\d+(\.[A-Za-z0-9]+)$""")
 private val DATE_REGEX = Regex("""(1[34]\d{2})/(\d{1,2})/(\d{1,2})""")
 private val NUMBER_REGEX = Regex("""\d+""")
+private val TOTAL_REGEX = Regex("""\d+""")
 private val POST_ID_REGEX = Regex("""postid-(\d+)""")
 private val CHAPTER_SLUG_REGEX = Regex("""\d+([-.]\d+)*""")
 private val CHAPTER_NAME_REGEX = Regex("""قسمت\s*([\d.]+)""")
