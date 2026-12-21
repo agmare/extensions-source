@@ -25,6 +25,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.util.Calendar
+import java.util.GregorianCalendar
+import java.util.TimeZone
 import kotlin.time.Duration.Companion.seconds
 
 @Source
@@ -269,12 +273,81 @@ class MANHWATOWER(
                         val chapNum = href.substringAfter("Chapter=").substringBefore(",")
 
                         setUrlWithoutDomain("/Manhwa/readerpage.php?manga=$mangaName&chap=$chapNum")
+                        date_upload = parseDate(element)
                     }
                 }
             }
         }
 
         return SMangaUpdate(manga = updatedManga, chapters = updatedChapters)
+    }
+
+    // --- Dates ---
+    // Looks for a date anywhere in the chapter row (Persian or Gregorian digits, Jalali or Gregorian year, or "2 days ago")
+    private fun parseDate(element: Element): Long {
+        element.selectFirst("time[datetime]")?.attr("datetime")?.let { value ->
+            GREGORIAN_DATE_REGEX.find(value)?.let { return gregorian(it) }
+        }
+
+        val text = (element.text() + " " + element.select("[title], [data-date], [data-time]").joinToString(" ") { it.attr("title") + " " + it.attr("data-date") + " " + it.attr("data-time") })
+            .map { if (it.isDigit()) Character.digit(it, 10).toString() else it.toString() }
+            .joinToString("")
+            .replace('-', '/')
+
+        JALALI_DATE_REGEX.find(text)?.let { return jalali(it) }
+        GREGORIAN_DATE_REGEX.find(text.replace('/', '-'))?.let { return gregorian(it) }
+        return relative(text)
+    }
+
+    private fun gregorian(match: MatchResult): Long {
+        val (year, month, day) = match.destructured
+        return GregorianCalendar(TimeZone.getTimeZone("Asia/Tehran")).apply {
+            clear()
+            set(year.toInt(), month.toInt() - 1, day.toInt(), 12, 0)
+        }.timeInMillis
+    }
+
+    // Jalali (Persian calendar) to Gregorian
+    private fun jalali(match: MatchResult): Long {
+        val (year, month, day) = match.destructured
+        val jy = year.toInt() + 1595
+        val jm = month.toInt()
+        var days = -355668 + 365 * jy + jy / 33 * 8 + (jy % 33 + 3) / 4 + day.toInt() +
+            if (jm < 7) (jm - 1) * 31 else (jm - 7) * 30 + 186
+        var gy = 400 * (days / 146097)
+        days %= 146097
+        if (days > 36524) {
+            days--
+            gy += 100 * (days / 36524)
+            days %= 36524
+            if (days >= 365) days++
+        }
+        gy += 4 * (days / 1461)
+        days %= 1461
+        if (days > 365) {
+            gy += (days - 1) / 365
+            days = (days - 1) % 365
+        }
+        return GregorianCalendar(TimeZone.getTimeZone("Asia/Tehran")).apply {
+            clear()
+            set(gy, Calendar.JANUARY, days + 1, 12, 0)
+        }.timeInMillis
+    }
+
+    private fun relative(text: String): Long {
+        val amount = Regex("""\d+""").find(text)?.value?.toLongOrNull()
+            ?: return if (text.contains("امروز")) System.currentTimeMillis() else 0L
+        val unit = when {
+            text.contains("ثانیه") -> 1_000L
+            text.contains("دقیقه") -> 60_000L
+            text.contains("ساعت") -> 3_600_000L
+            text.contains("روز") -> 86_400_000L
+            text.contains("هفته") -> 604_800_000L
+            text.contains("ماه") -> 2_592_000_000L
+            text.contains("سال") -> 31_536_000_000L
+            else -> return 0L
+        }
+        return System.currentTimeMillis() - amount * unit
     }
 
     // --- Page Links (Multi-Server Fallback & Dynamic Generation) ---
@@ -445,6 +518,8 @@ private class IndexedManga(
 private const val INDEX_MAX_AGE_MS = 30 * 60 * 1000L
 private const val MAX_INDEX_PAGES = 200
 
+private val JALALI_DATE_REGEX = Regex("""(1[34]\d{2})/(\d{1,2})/(\d{1,2})""")
+private val GREGORIAN_DATE_REGEX = Regex("""(20\d{2})-(\d{1,2})-(\d{1,2})""")
 private val CHAPTER_REGEX = Regex("""آخرین قسمت منتشر شده:\s*(\d+)""")
 private val NON_WORD_REGEX = Regex("""[^\p{L}\p{N}\s]""")
 private val SPACES_REGEX = Regex("""\s+""")
