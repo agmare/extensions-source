@@ -285,14 +285,14 @@ class MANHWATOWER(
     // --- Dates ---
     // Looks for a date anywhere in the chapter row (Persian or Gregorian digits, Jalali or Gregorian year, or "2 days ago")
     private fun parseDate(element: Element): Long {
-        element.selectFirst("time[datetime]")?.attr("datetime")?.let { value ->
-            GREGORIAN_DATE_REGEX.find(value)?.let { return gregorian(it) }
-        }
+        // The date is the yellow <small> line, e.g. "۱۴۰۴/۰۹/۳۰" or "9 ساعت پیش". The row's other text holds the chapter number.
+        val raw = element.selectFirst("small.text-warning")?.text() ?: return 0L
 
-        val text = (element.text() + " " + element.select("[title], [data-date], [data-time]").joinToString(" ") { it.attr("title") + " " + it.attr("data-date") + " " + it.attr("data-time") })
+        val text = raw
             .map { if (it.isDigit()) Character.digit(it, 10).toString() else it.toString() }
             .joinToString("")
             .replace('-', '/')
+            .trim()
 
         JALALI_DATE_REGEX.find(text)?.let { return jalali(it) }
         GREGORIAN_DATE_REGEX.find(text.replace('/', '-'))?.let { return gregorian(it) }
